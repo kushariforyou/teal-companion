@@ -1,0 +1,289 @@
+// Teal Companion: click the toolbar button (or Alt+Shift+T) on a job page.
+// It reads the job, opens Teal's job tracker in a new tab and fills the
+// Add Job form. It never clicks Save: you review and save it yourself.
+
+const TEAL_URL = 'https://app.tealhq.com/job-tracker';
+
+chrome.action.onClicked.addListener(async (tab) => {
+  try {
+    badge('…', '#888');
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: extractJob,
+    });
+    if (!result) throw new Error('Could not read this page.');
+    const job = await enrichFromEmbed(result);
+
+    const teal = await chrome.tabs.create({ url: TEAL_URL, index: tab.index + 1 });
+    await waitForLoad(teal.id);
+    const [{ result: msg }] = await chrome.scripting.executeScript({
+      target: { tabId: teal.id },
+      func: fillTeal,
+      args: [job],
+    });
+    badge(msg === 'ok' ? '✓' : '!', msg === 'ok' ? '#1a7f5a' : '#c0392b');
+  } catch (e) {
+    console.error(e);
+    badge('!', '#c0392b');
+    chrome.action.setTitle({ title: 'Teal Companion: ' + (e.message || e) });
+  }
+  setTimeout(() => badge(''), 4000);
+});
+
+function badge(text, color) {
+  chrome.action.setBadgeText({ text });
+  if (color) chrome.action.setBadgeBackgroundColor({ color });
+}
+
+function waitForLoad(tabId) {
+  return new Promise((resolve) => {
+    const done = (id, info) => {
+      if (id === tabId && info.status === 'complete') {
+        chrome.tabs.onUpdated.removeListener(done);
+        resolve();
+      }
+    };
+    chrome.tabs.onUpdated.addListener(done);
+  });
+}
+
+// Greenhouse and Ashby forms embedded in a company site live in a frame the
+// page can't read, so fetch the job from their public job-board APIs instead.
+async function enrichFromEmbed(job) {
+  const e = job.embed;
+  if (!e) return job;
+  try {
+    if (e.type === 'greenhouse') {
+      const r = await fetch(`https://boards-api.greenhouse.io/v1/boards/${e.board}/jobs/${e.id}`);
+      if (r.ok) {
+        const d = await r.json();
+        return {
+          ...job,
+          title: d.title || job.title,
+          location: d.location?.name || job.location,
+          html: d.content || job.html,
+          htmlEscaped: !!d.content,
+          url: e.url,
+        };
+      }
+    }
+    if (e.type === 'ashby') {
+      const r = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${e.board}`);
+      if (r.ok) {
+        const d = await r.json();
+        const j = (d.jobs || []).find((x) => x.id === e.id || (x.jobUrl || '').includes(e.id));
+        if (j) {
+          return {
+            ...job,
+            title: j.title || job.title,
+            location: j.isRemote && !j.location ? 'Remote' : j.location || job.location,
+            html: j.descriptionHtml || job.html,
+            url: j.jobUrl || e.url,
+          };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Embed lookup failed', err);
+  }
+  return { ...job, url: e.url };
+}
+
+// ---------------------------------------------------------------------------
+// Runs inside the job page. Must be self-contained (no outside references).
+function extractJob() {
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const meta = (k) =>
+    document.querySelector(`meta[property="${k}"],meta[name="${k}"]`)?.content?.trim() || '';
+  const out = { title: '', company: '', location: '', html: '', url: '', ats: '' };
+
+  // 1. Which ATS is this, and is the real job in an embedded frame?
+  const html = document.documentElement.innerHTML;
+  const frames = [...document.querySelectorAll('iframe')].map((f) => f.src);
+  const gh = frames.find((s) => /greenhouse\.io/.test(s));
+  const ash = frames.find((s) => /ashbyhq\.com/.test(s));
+  if (gh) {
+    const u = new URL(gh), p = u.searchParams;
+    const board = p.get('for'), id = p.get('token');
+    if (board && id) out.embed = { type: 'greenhouse', board, id,
+      url: `${u.origin}${u.pathname}?for=${board}&token=${id}` };
+    out.ats = 'Greenhouse';
+  } else if (ash) {
+    const u = new URL(ash);
+    const [board, id] = u.pathname.split('/').filter(Boolean);
+    if (board && id) out.embed = { type: 'ashby', board, id, url: `${u.origin}/${board}/${id}` };
+    out.ats = 'Ashby';
+  }
+  const host = location.hostname;
+  if (!out.ats) {
+    out.ats =
+      /greenhouse\.io/.test(host) ? 'Greenhouse' :
+      /ashbyhq\.com/.test(host) ? 'Ashby' :
+      /myworkday(jobs|site)\.com/.test(host) ? 'Workday' :
+      /lever\.co/.test(host) ? 'Lever' :
+      /clearcompany\.com/.test(host) ? 'ClearCompany' :
+      /rmkcdn|successfactors|jobs2web/i.test(html) ? 'SuccessFactors' :
+      /icims\.com/.test(host) ? 'iCIMS' :
+      /smartrecruiters\.com/.test(host) ? 'SmartRecruiters' :
+      /taleo\.net/.test(host) ? 'Taleo' : '';
+  }
+
+  // 2. Structured data: JSON-LD JobPosting (Workday, Lever, Greenhouse, many others)
+  const fromLoc = (l) => {
+    const a = l?.address || l || {};
+    return [a.addressLocality, a.addressRegion, a.addressCountry?.name || a.addressCountry]
+      .filter((x) => typeof x === 'string' && x).join(', ');
+  };
+  const findPosting = (o) => {
+    if (!o || typeof o !== 'object') return null;
+    if (Array.isArray(o)) { for (const x of o) { const r = findPosting(x); if (r) return r; } return null; }
+    const t = o['@type'];
+    if (t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'))) return o;
+    return findPosting(o['@graph']);
+  };
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    let jp;
+    try { jp = findPosting(JSON.parse(s.textContent)); } catch (e) { continue; }
+    if (!jp) continue;
+    out.title ||= clean(jp.title);
+    out.company ||= clean(jp.hiringOrganization?.name || (typeof jp.hiringOrganization === 'string' ? jp.hiringOrganization : ''));
+    const locs = [].concat(jp.jobLocation || []).map(fromLoc).filter(Boolean);
+    out.location ||= locs.join(' / ') || (jp.jobLocationType === 'TELECOMMUTE' ? 'Remote' : '');
+    if (jp.jobLocationType === 'TELECOMMUTE' && out.location && !/remote/i.test(out.location)) out.location += ' (Remote)';
+    out.html ||= jp.description || '';
+    out.url ||= jp.url || '';
+    break;
+  }
+
+  // 3. Microdata (itemprop): SuccessFactors and other older career sites
+  const ip = (k) => {
+    const e = document.querySelector(`[itemprop="${k}"]`);
+    return e ? clean(e.getAttribute('content') || e.innerText) : '';
+  };
+  out.title ||= ip('title');
+  out.company ||= ip('hiringOrganization');
+  out.location ||= [ip('addressLocality'), ip('addressRegion'), ip('addressCountry')].filter(Boolean).join(', ');
+  if (!out.html) out.html = document.querySelector('[itemprop="description"]')?.innerHTML || '';
+
+  // 4. Generic fallbacks
+  const ogTitle = meta('og:title') || document.title;
+  const parts = ogTitle.split(/\s+(?:at|@)\s+|\s+[|\u2013\u2014-]\s+/);
+  out.title ||= clean(document.querySelector('h1')?.innerText) || clean(parts[0]);
+  out.company ||= meta('og:site_name') || (parts.length > 1 ? clean(parts[1]) : '') ||
+    host.replace(/^(www|jobs|careers?|apply|boards?|corporatecareers)\./, '').split('.')[0];
+
+  if (!out.location) {
+    // A label like "Location" / "Job Location" followed by its value
+    for (const el of document.querySelectorAll('dt,th,label,strong,b,span,div,p,h3,h4')) {
+      if (el.children.length > 1) continue;
+      if (!/^(job\s+)?locations?:?$/i.test(clean(el.innerText))) continue;
+      const val = clean(el.nextElementSibling?.innerText || el.parentElement?.innerText.replace(el.innerText, ''));
+      if (val && val.length < 120) { out.location = val; break; }
+    }
+  }
+
+  // Description: text you've highlighted wins, then the largest description-like block
+  const sel = window.getSelection();
+  if (sel && sel.toString().trim().length > 100) {
+    const div = document.createElement('div');
+    for (let i = 0; i < sel.rangeCount; i++) div.appendChild(sel.getRangeAt(i).cloneContents());
+    out.html = div.innerHTML;
+  }
+  if (!out.html) {
+    const cands = [...document.querySelectorAll(
+      '[class*="description" i],[id*="description" i],[class*="job-details" i],[class*="jobdetail" i],article,main'
+    )].filter((e) => e.innerText.trim().length > 300);
+    cands.sort((a, b) => a.innerText.length - b.innerText.length); // smallest block that still holds the text
+    out.html = cands[0]?.innerHTML || '';
+  }
+  if (!out.html) out.html = clean(meta('og:description') || meta('description'));
+
+  // URL: canonical link, minus tracking and /apply
+  if (!out.url) {
+    const canon = document.querySelector('link[rel="canonical"]')?.href;
+    const u = new URL(canon && new URL(canon).pathname.length > 1 ? canon : location.href);
+    for (const k of [...u.searchParams.keys()]) if (/^(utm_|feedId$|source$|gh_src$|ref$)/i.test(k)) u.searchParams.delete(k);
+    u.hash = '';
+    u.pathname = u.pathname.replace(/\/apply(\/.*)?$/, '');
+    out.url = u.toString();
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Runs inside Teal's job tracker. Must be self-contained. Never saves.
+async function fillTeal(job) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (fn, ms = 20000) => {
+    for (let t = 0; t < ms; t += 250) { const v = fn(); if (v) return v; await sleep(250); }
+    return null;
+  };
+  const toast = (text, bad) => {
+    const d = document.createElement('div');
+    d.textContent = text;
+    Object.assign(d.style, { position: 'fixed', top: '16px', left: '50%', transform: 'translateX(-50%)',
+      zIndex: 2147483647, background: bad ? '#c0392b' : '#0f5c4a', color: '#fff', padding: '10px 16px',
+      borderRadius: '8px', font: '14px system-ui, sans-serif', boxShadow: '0 4px 16px rgba(0,0,0,.25)' });
+    document.body.appendChild(d);
+    setTimeout(() => d.remove(), 7000);
+  };
+
+  let form = document.querySelector('[role="dialog"] input[name="role"]');
+  if (!form) {
+    const btn = await waitFor(() =>
+      [...document.querySelectorAll('button')].find((b) => /^\s*\+?\s*add job\s*$/i.test(b.innerText)));
+    if (!btn) { toast('Teal Companion: couldn\'t find Add Job. Are you signed in to Teal?', true); return 'no-button'; }
+    btn.click();
+    form = await waitFor(() => document.querySelector('[role="dialog"] input[name="role"]'), 8000);
+    if (!form) { toast('Teal Companion: the Add Job form didn\'t open.', true); return 'no-form'; }
+  }
+  const dlg = form.closest('[role="dialog"]');
+
+  const setVal = (name, v) => {
+    const el = dlg.querySelector(`input[name="${name}"]`);
+    if (!el || !v) return;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  setVal('role', job.title);
+  setVal('url', job.url);
+  setVal('company_name', job.company);
+  setVal('location', job.location);
+
+  // Clean the description down to simple formatting before pasting it in.
+  let raw = job.html || '';
+  if (job.htmlEscaped) { const ta = document.createElement('textarea'); ta.innerHTML = raw; raw = ta.value; }
+  const doc = new DOMParser().parseFromString(raw, 'text/html');
+  const KEEP = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'STRONG', 'B', 'EM', 'I', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+  const walk = (node) => {
+    for (const c of [...node.childNodes]) {
+      if (c.nodeType === 8) { c.remove(); continue; }
+      if (c.nodeType !== 1) continue;
+      if (/^(SCRIPT|STYLE|NOSCRIPT|IFRAME|SVG|BUTTON|FORM|IMG|VIDEO|OBJECT)$/.test(c.tagName)) { c.remove(); continue; }
+      walk(c);
+      if (KEEP.has(c.tagName)) { for (const a of [...c.attributes]) c.removeAttribute(a.name); }
+      else if (c.tagName === 'DIV') {
+        const p = doc.createElement('p'); p.append(...c.childNodes); c.replaceWith(p);
+      } else c.replaceWith(...c.childNodes);
+    }
+  };
+  walk(doc.body);
+  const cleanHtml = doc.body.innerHTML.trim();
+  const text = doc.body.innerText || doc.body.textContent || '';
+
+  const ed = dlg.querySelector('.ProseMirror,[contenteditable="true"]');
+  if (ed && cleanHtml) {
+    ed.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/html', cleanHtml);
+    dt.setData('text/plain', text);
+    ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    await sleep(300);
+    if (ed.innerText.trim().length < 20) document.execCommand('insertText', false, text);
+  }
+
+  dlg.querySelector('input[name="role"]').focus();
+  toast(`Teal Companion: filled from ${job.ats || 'this page'}. Check the fields, then click Save Job.`);
+  return 'ok';
+}
