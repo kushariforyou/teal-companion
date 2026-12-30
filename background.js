@@ -167,6 +167,59 @@ function extractJob() {
       /phenompeople|cdn\.phenom/i.test(html) ? 'Phenom' : '';
   }
 
+  // Taleo career sections have no structured data, and their first heading is
+  // "Main menu", so read Taleo's own fields instead.
+  const taleoTitle = document.querySelector('[id$="reqTitleLinkAction.row1"]');
+  if (taleoTitle) {
+    const num = clean(document.querySelector('[id$="reqContestNumberValue.row1"]')?.innerText);
+    out.title = clean(taleoTitle.innerText) + (num ? ` - (${num})` : '');
+
+    // Company: Taleo shows none, so take the name from the site's logo, link or
+    // subdomain (e.g. "Humber"), then prefer the fuller form the page uses most,
+    // like "Humber Polytechnic" (ignoring street names such as "Humber College Blvd.").
+    const text = document.body.innerText;
+    const sub = host.split('.')[0];
+    const hint = [...document.querySelectorAll('header img[alt], img[alt*="logo" i], a[title*="home" i], a img[alt]')]
+      .map((e) => clean(e.alt || e.title).replace(/\s*(logo|homepage|home page|home)\s*$/i, ''))
+      .find((s) => s && s.length < 60);
+    const word = (hint || '').split(' ')[0];
+    const name = new RegExp(`^${sub}$`, 'i').test(word) ? word : sub;
+    // Match the name in any case ("HUMBER" in a menu, "Humber" in the text)
+    const namePat = name.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&')
+      .replace(/[a-z]/gi, (c) => `[${c.toUpperCase()}${c.toLowerCase()}]`);
+    const counts = {};
+    const re = new RegExp(`\\b${namePat}\\s+(Polytechnic|College|University|Institute|Hospital|Health(?:\\s+Sciences)?|Group|Inc\\.?|Corporation|Ltd\\.?|Bank|School|Board|Council|Foundation|Network)\\b(?!\\s+(Blvd|Boulevard|Road|Rd|Street|St|Avenue|Ave|Drive|Dr|Way|Campus)\\b)`, 'g');
+    const nice = word && new RegExp(`^${sub}$`, 'i').test(word) && word !== word.toUpperCase()
+      ? word : name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+    for (const m of text.matchAll(re)) {
+      const k = clean(nice + ' ' + m[1]);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    out.company = best ? best[0] : (hint || nice);
+
+    // Location: the "Location" / "Work Locations" row, city part only
+    const lab = [...document.querySelectorAll('.contentlinepanel span, .contentlinepanel div')]
+      .find((e) => /^(primary |work |job )?locations?:?$/i.test(clean(e.textContent)));
+    if (lab) {
+      const lines = lab.closest('.contentlinepanel').innerText.replace(lab.innerText, '')
+        .replace(/^\s*:/, '').split('\n').map(clean).filter(Boolean);
+      let loc = lines.length > 1 ? lines.slice(1).join(', ') : (lines[0] || '');
+      const pc = loc.match(/\b([A-Z])\d[A-Z] ?\d[A-Z]\d\b/);
+      if (pc) {
+        const prov = { A: 'NL', B: 'NS', C: 'PE', E: 'NB', G: 'QC', H: 'QC', J: 'QC', K: 'ON', L: 'ON', M: 'ON', N: 'ON', P: 'ON',
+          R: 'MB', S: 'SK', T: 'AB', V: 'BC', X: 'NT', Y: 'YT' }[pc[1]];
+        loc = clean(loc.replace(pc[0], '')).replace(/,$/, '') + (prov ? `, ${prov}, Canada` : '');
+      }
+      out.location = loc;
+    }
+
+    // Description: Taleo's text blocks (description, then qualifications)
+    const blocks = [...document.querySelectorAll('.contentlinepanel span.text')]
+      .filter((e) => (e.innerText || '').trim().length > 200);
+    if (blocks.length) out.html = blocks.map((e) => e.innerHTML).join('<br><br>');
+  }
+
   // 2. Structured data: JSON-LD JobPosting (Workday, Lever, Greenhouse, many others)
   const fromLoc = (l) => {
     const a = l?.address || l || {};
