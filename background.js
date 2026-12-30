@@ -12,7 +12,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       func: extractJob,
     });
     if (!result) throw new Error('Could not read this page.');
-    const job = await enrichFromEmbed(result);
+    const job = await enrichFromEmbed(mergePhenom(result, await readPhenom(tab.id)));
 
     const teal = await chrome.tabs.create({ url: TEAL_URL, index: tab.index + 1 });
     await waitForLoad(teal.id);
@@ -45,6 +45,44 @@ function waitForLoad(tabId) {
     };
     chrome.tabs.onUpdated.addListener(done);
   });
+}
+
+// Phenom career sites (e.g. jobs.bell.ca, careers.thalesgroup.com) keep the job
+// in the page's own data (phApp.ddo), which only the page's main world can see.
+async function readPhenom(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: () => {
+        const j = window.phApp?.ddo?.jobDetail?.data?.job;
+        if (!j || !j.title) return null;
+        const locs = [].concat(j.multi_location || []).map((l) => l?.cityStateCountry || l?.location).filter(Boolean);
+        return {
+          title: j.title || '',
+          company: j.companyName || j.brand || '',
+          location: (locs.length ? [...new Set(locs)].join(' / ') : j.cityStateCountry || j.location || '') +
+            (/remote/i.test(j.workplaceType || j.remote || '') ? ' (Remote)' : ''),
+          html: j.description || '',
+        };
+      },
+    });
+    return result || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function mergePhenom(job, ph) {
+  if (!ph) return job;
+  return {
+    ...job,
+    title: ph.title || job.title,
+    company: ph.company || job.company,
+    location: ph.location || job.location,
+    html: job.selected ? job.html : ph.html || job.html,
+    ats: 'Phenom',
+  };
 }
 
 // Greenhouse and Ashby forms embedded in a company site live in a frame the
@@ -125,7 +163,8 @@ function extractJob() {
       /rmkcdn|successfactors|jobs2web/i.test(html) ? 'SuccessFactors' :
       /icims\.com/.test(host) ? 'iCIMS' :
       /smartrecruiters\.com/.test(host) ? 'SmartRecruiters' :
-      /taleo\.net/.test(host) ? 'Taleo' : '';
+      /taleo\.net/.test(host) ? 'Taleo' :
+      /phenompeople|cdn\.phenom/i.test(html) ? 'Phenom' : '';
   }
 
   // 2. Structured data: JSON-LD JobPosting (Workday, Lever, Greenhouse, many others)
@@ -177,7 +216,7 @@ function extractJob() {
     for (const el of document.querySelectorAll('dt,th,label,strong,b,span,div,p,h3,h4')) {
       if (el.children.length > 1) continue;
       if (!/^(job\s+)?locations?:?$/i.test(clean(el.innerText))) continue;
-      const val = clean(el.nextElementSibling?.innerText || el.parentElement?.innerText.replace(el.innerText, ''));
+      const val = clean(el.nextElementSibling?.innerText || (el.parentElement?.innerText || '').replace(el.innerText || '', ''));
       if (val && val.length < 120) { out.location = val; break; }
     }
   }
@@ -188,12 +227,13 @@ function extractJob() {
     const div = document.createElement('div');
     for (let i = 0; i < sel.rangeCount; i++) div.appendChild(sel.getRangeAt(i).cloneContents());
     out.html = div.innerHTML;
+    out.selected = true;
   }
   if (!out.html) {
     const cands = [...document.querySelectorAll(
       '[class*="description" i],[id*="description" i],[class*="job-details" i],[class*="jobdetail" i],article,main'
-    )].filter((e) => e.innerText.trim().length > 300);
-    cands.sort((a, b) => a.innerText.length - b.innerText.length); // smallest block that still holds the text
+    )].filter((e) => (e.innerText || '').trim().length > 300);
+    cands.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length); // smallest block that still holds the text
     out.html = cands[0]?.innerHTML || '';
   }
   if (!out.html) out.html = clean(meta('og:description') || meta('description'));
@@ -253,7 +293,13 @@ async function fillTeal(job) {
 
   // Clean the description down to simple formatting before pasting it in.
   let raw = job.html || '';
-  if (job.htmlEscaped) { const ta = document.createElement('textarea'); ta.innerHTML = raw; raw = ta.value; }
+  // Some sources store the description HTML-escaped ("&lt;div&gt;" instead of "<div>"): Greenhouse's API, and many
+  // schema.org JobPosting blocks (e.g. applytojobs.ca). Decode it, up to twice for double-escaped text, so the tags
+  // become formatting instead of showing up as literal text in Teal.
+  const escaped = (s) => /&lt;\/?(p|div|br|ul|ol|li|strong|b|em|span|h[1-6])\b/i.test(s) && !/<\/?(p|div|br|ul|ol|li|strong|span)\b/i.test(s);
+  for (let i = 0; i < 2 && (job.htmlEscaped && i === 0 || escaped(raw)); i++) {
+    const ta = document.createElement('textarea'); ta.innerHTML = raw; raw = ta.value;
+  }
   const doc = new DOMParser().parseFromString(raw, 'text/html');
   const KEEP = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'STRONG', 'B', 'EM', 'I', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
   const walk = (node) => {
