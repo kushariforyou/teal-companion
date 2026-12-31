@@ -87,6 +87,7 @@ function mergePhenom(job, ph) {
 
 // Greenhouse and Ashby forms embedded in a company site live in a frame the
 // page can't read, so fetch the job from their public job-board APIs instead.
+// Gem job boards are read the same way.
 async function enrichFromEmbed(job) {
   const e = job.embed;
   if (!e) return job;
@@ -102,6 +103,21 @@ async function enrichFromEmbed(job) {
           html: d.content || job.html,
           htmlEscaped: !!d.content,
           url: e.url,
+        };
+      }
+    }
+    if (e.type === 'gem') {
+      const r = await fetch(`https://api.gem.com/job_board/v0/${e.board}/job_posts/${e.id}`);
+      if (r.ok) {
+        const d = await r.json();
+        const offices = (d.offices || []).map((o) => o.name).filter(Boolean);
+        const loc = offices.join('; ') || d.location?.name || '';
+        return {
+          ...job,
+          title: d.title || job.title,
+          location: loc ? (d.location_type === 'remote' ? `${loc} (Remote)` : loc) : (d.location_type === 'remote' ? 'Remote' : job.location),
+          html: d.content || job.html,
+          url: d.absolute_url || e.url,
         };
       }
     }
@@ -164,7 +180,25 @@ function extractJob() {
       /icims\.com/.test(host) ? 'iCIMS' :
       /smartrecruiters\.com/.test(host) ? 'SmartRecruiters' :
       /taleo\.net/.test(host) ? 'Taleo' :
+      /(^|\.)gem\.com$/.test(host) ? 'Gem' :
       /phenompeople|cdn\.phenom/i.test(html) ? 'Phenom' : '';
+  }
+
+  // Gem job boards (jobs.gem.com/<company>/<post id>): the host is Gem's, not the
+  // employer's, so take the company from the board name in the address, using the
+  // spelling the page itself uses (e.g. "jetzero" -> "JetZero"). The rest comes
+  // from Gem's public job-board API.
+  if (/(^|\.)gem\.com$/.test(host)) {
+    const [board, id] = location.pathname.split('/').filter(Boolean);
+    if (board) {
+      const words = board.split(/[-_]+/);
+      const re = new RegExp(`\\b${words.map((w) => w.replace(/[^a-z0-9]/gi, '')).join('[\\s-]?')}\\b`, 'gi');
+      const seen = {};
+      for (const m of document.body.innerText.matchAll(re)) seen[m[0]] = (seen[m[0]] || 0) + 1;
+      const best = Object.entries(seen).sort((a, b) => b[1] - a[1])[0];
+      out.company = best ? best[0] : words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+      if (id) out.embed = { type: 'gem', board, id, url: location.href };
+    }
   }
 
   // Taleo career sections have no structured data, and their first heading is
