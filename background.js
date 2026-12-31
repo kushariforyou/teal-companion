@@ -181,6 +181,7 @@ function extractJob() {
       /smartrecruiters\.com/.test(host) ? 'SmartRecruiters' :
       /taleo\.net/.test(host) ? 'Taleo' :
       /(^|\.)gem\.com$/.test(host) ? 'Gem' :
+      /(^|\.)ultipro\.(com|ca)$|(^|\.)ukg\.net$/.test(host) ? 'UKG Pro' :
       /phenompeople|cdn\.phenom/i.test(html) ? 'Phenom' : '';
   }
 
@@ -297,6 +298,9 @@ function extractJob() {
   out.title ||= clean(document.querySelector('h1')?.innerText) || clean(parts[0]);
   out.company ||= meta('og:site_name') || (parts.length > 1 ? clean(parts[1]) : '') ||
     host.replace(/^(www|jobs|careers?|apply|boards?|corporatecareers)\./, '').split('.')[0];
+  // Careers-site names often carry a suffix ("AnswerNet Opportunities", "Acme Careers"); keep just the company.
+  const bare = clean(out.company.replace(/\s+(?:careers?|career\s+(?:site|portal|center|centre)|jobs?|job\s+(?:board|openings|opportunities)|opportunities|openings|recruiting|employment|hiring)\s*$/i, ''));
+  if (bare) out.company = bare;
 
   if (!out.location) {
     // A label like "Location" / "Job Location" followed by its value

@@ -25,6 +25,10 @@ then click the icon. Your highlighted text is used instead.
 
 ## Changelog
 
+**1.1.4**
+- Company names no longer keep a careers-site suffix: "AnswerNet Opportunities" is now "AnswerNet" (same for "... Careers", "... Jobs" and similar).
+- UKG Pro / UltiPro job pages are now named as such.
+
 **1.1.3**
 - Added Gem job boards (jobs.gem.com). The company was being read as "gem" from the web address; it now comes from the board name, spelled the way the page writes it (e.g. JetZero), and the title, office location and description come from Gem's job API.
 
