@@ -185,6 +185,24 @@ function extractJob() {
       /phenompeople|cdn\.phenom/i.test(html) ? 'Phenom' : '';
   }
 
+  // Quarksup job boards (candidate.quarksup.net/<company>/.../postings/<id>): an Angular
+  // app with no structured data and a generic "Candidate" page title, so read its own markup.
+  if (/(^|\.)quarksup\.net$/.test(host)) {
+    const head = document.querySelector('.job-listing-content-title.visible') || document.querySelector('.job-listing-content-title');
+    if (head) {
+      out.title = clean(head.querySelector('.job-title')?.innerText) || out.title;
+      out.company = clean(head.querySelector('.name')?.innerText) || out.company;
+      const tags = [...head.querySelectorAll('.qup-tag-label')].map((e) => clean(e.innerText)).filter(Boolean);
+      const loc = tags.filter((t) => !/contract|contrat|permanent|temporary|intern|stage|alternance|apprenti|freelance|full[- ]?time|part[- ]?time|\bCDI\b|\bCDD\b|remuneration|salary/i.test(t));
+      if (loc.length) out.location = loc.join(' / ');
+    }
+    // "About" (the company) and "Description" (the role) sections: keep the description.
+    const label = [...document.querySelectorAll('body *')].find((e) => e.children.length === 0 && /^(description|description du poste|job description)$/i.test(e.textContent.trim()) && e.offsetParent);
+    const sec = label?.parentElement?.parentElement;
+    if (sec) { const c = sec.cloneNode(true); c.firstElementChild?.remove(); if (clean(c.innerText).length > 80) out.html = c.innerHTML; }
+    out.ats = 'Quarksup';
+  }
+
   // Gem job boards (jobs.gem.com/<company>/<post id>): the host is Gem's, not the
   // employer's, so take the company from the board name in the address, using the
   // spelling the page itself uses (e.g. "jetzero" -> "JetZero"). The rest comes
